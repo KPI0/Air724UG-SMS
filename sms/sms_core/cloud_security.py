@@ -69,8 +69,14 @@ def cloud_connection_target_for_display(url) -> str:
         return hidden
 
 
+class CloudTrustStoreError(RuntimeError):
+    """Unable to initialize the local WSS trust store."""
+
+
 def cloud_connection_error_for_display(exc) -> str:
     """Transport errors can echo the login payload or URL, so omit their text."""
+    if isinstance(exc, CloudTrustStoreError):
+        return "本地证书库不可用，请选择「文件 → 重启软件」，重启后仍失败请重新安装客户端"
     if isinstance(exc, ssl.SSLCertVerificationError):
         return "TLS 服务器证书验证失败"
     if isinstance(exc, ssl.SSLError):

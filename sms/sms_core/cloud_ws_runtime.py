@@ -15,6 +15,7 @@ from sms_core.cloud_runtime import (
     next_cloud_backoff,
 )
 from sms_core.cloud_security import (
+    CloudTrustStoreError,
     cloud_auth_message_for_display,
     cloud_connection_error_for_display,
     cloud_connection_target_for_display,
@@ -64,29 +65,41 @@ def base_cloud_backoff(reconnect_interval):
         return 1.0
 
 
-def build_cloud_ssl_context(
-    url,
-    *,
-    create_default_context=ssl.create_default_context,
-    certifi_where=None,
-):
-    """为 WSS 合并系统信任库和 certifi CA；普通 WS 不创建 TLS 上下文。"""
+_cloud_ssl_lock = threading.Lock()
+_default_cloud_ssl_context = None
+
+
+def _load_cloud_ssl_context(create_default_context, certifi_where):
+    try:
+        if certifi_where is None:
+            from certifi import where as certifi_where
+
+        context = create_default_context()
+        context.load_verify_locations(cafile=certifi_where())
+    except Exception as exc:
+        raise CloudTrustStoreError("WSS 根证书库初始化失败") from exc
+    return context
+
+
+def prepare_cloud_ssl_context():
+    # Publish only a fully initialized context and never modify it after sharing it.
+    global _default_cloud_ssl_context
+    with _cloud_ssl_lock:
+        if _default_cloud_ssl_context is None:
+            _default_cloud_ssl_context = _load_cloud_ssl_context(ssl.create_default_context, None)
+        return _default_cloud_ssl_context
+
+
+def build_cloud_ssl_context(url, *, create_default_context=None, certifi_where=None):
+    """为 WSS 合并系统信任库与 certifi CA。普通 WS 不使用 TLS 上下文。"""
     scheme = urlsplit(str(url or "").strip()).scheme.lower()
     if scheme != "wss":
         return None
-
-    if certifi_where is None:
-        try:
-            from certifi import where as certifi_where
-        except Exception as exc:
-            raise RuntimeError("WSS 连接缺少 certifi 根证书库，请重新安装客户端依赖") from exc
-
-    context = create_default_context()
-    try:
-        context.load_verify_locations(cafile=certifi_where())
-    except Exception as exc:
-        raise RuntimeError("WSS 根证书库加载失败，请重新安装客户端") from exc
-    return context
+    if create_default_context is None and certifi_where is None:
+        return prepare_cloud_ssl_context()
+    if create_default_context is None:
+        create_default_context = ssl.create_default_context
+    return _load_cloud_ssl_context(create_default_context, certifi_where)
 
 
 def cloud_websocket_connect_kwargs(url, *, ssl_context_factory=build_cloud_ssl_context):
@@ -266,6 +279,7 @@ async def cloud_ws_main_runtime(
     last_imei_request = 0.0
     current_backoff = base_cloud_backoff(reconnect_interval)
     auth_blocked = False
+    last_connection_error = None
 
     while not stop_event.is_set():
         try:
@@ -282,8 +296,10 @@ async def cloud_ws_main_runtime(
             if stop_event.is_set():
                 break
 
-            set_cloud_status("🌐 连接中", "#b26a00")
-            log(f"正在连接：{cloud_connection_target_for_display(url)}", show_main=True)
+            first_attempt = last_connection_error is None
+            if first_attempt:
+                set_cloud_status("🌐 连接中", "#b26a00")
+            log(f"正在连接：{cloud_connection_target_for_display(url)}", show_main=first_attempt)
 
             async with connect(url, **cloud_websocket_connect_kwargs(url)) as ws:
                 if stop_event.is_set():
@@ -338,6 +354,7 @@ async def cloud_ws_main_runtime(
                     set_cloud_status("🌐 授权失败", "#cc0000")
                     await ws.close()
                     raise RuntimeError("设备登录确认超时，等待网络恢复后重试")
+                last_connection_error = None
                 current_backoff = base_cloud_backoff(reconnect_interval)
                 schedule_pending_sms_events()
 
@@ -370,8 +387,12 @@ async def cloud_ws_main_runtime(
             set_connection_state(None, connected=False, authorized=False)
             reset_serial_log_state()
             err = cloud_connection_error_for_display(e)
-            set_cloud_status("🌐 重连中", "#b26a00")
-            log(f"连接异常：{err}")
+            if isinstance(e, CloudTrustStoreError):
+                set_cloud_status("🌐 本地证书库不可用", "#cc0000")
+            else:
+                set_cloud_status("🌐 重连中", "#b26a00")
+            log(f"连接异常：{err}", show_main=err != last_connection_error, filter_main=False)
+            last_connection_error = err
 
             for _ in range(cloud_backoff_sleep_ticks(current_backoff)):
                 if stop_event.is_set():

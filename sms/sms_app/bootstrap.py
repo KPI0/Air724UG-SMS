@@ -84,6 +84,7 @@ from sms_core.cloud_runtime import (
 from sms_core.cloud_command_security import read_cloud_command_permissions
 from sms_app.cloud_namespace_bindings import install_cloud_namespace_bindings
 from sms_app.version import APP_VERSION as CLIENT_VERSION
+from sms_core.cloud_ws_runtime import prepare_cloud_ssl_context
 from sms_core.cloud_auth import auth_match_result as _cloud_auth_match_result
 from sms_core.cloud_payloads import (
     build_call_event_payload as _cloud_build_call_event_payload,
@@ -106,6 +107,8 @@ from sms_core.cloud_sms_event_runtime import (
     CloudSmsEventDrainState,
 )
 from sms_core.cloud_security import (
+    CloudTrustStoreError,
+    cloud_connection_error_for_display,
     check_replay_window as _cloud_check_replay_window_core,
     safe_preview as _cloud_safe_preview,
 )
@@ -739,6 +742,11 @@ def _start_services():
     if CLOUD_CONTROL_ENABLED:
         start_cloud_control()
     serial_thread = start_daemon_thread("serial_reader", read_serial, log_error=log_file_only)
+    if getattr(sys, "frozen", False):
+        try:
+            prepare_cloud_ssl_context()
+        except CloudTrustStoreError as exc:
+            log_file_only(f"云端证书初始化失败：{cloud_connection_error_for_display(exc)}")
     if (
         AUTOSTART_IS_LEADER
         and ALLOW_MULTI_INSTANCE

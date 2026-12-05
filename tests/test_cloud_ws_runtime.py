@@ -1,11 +1,18 @@
 ﻿import asyncio
+import shutil
 import socket
 import ssl
+import tempfile
 import unittest
 from functools import partial
+from pathlib import Path
+from unittest.mock import patch
 
-from sms_ui.cloud_control_namespace_runtime import cloud_log_namespace_runtime
+import certifi
 
+from sms_app.cloud_namespace_bindings import install_cloud_namespace_bindings
+from sms_core import cloud_ws_runtime
+from sms_core.cloud_security import CloudTrustStoreError
 from sms_core.cloud_ws_runtime import (
     base_cloud_backoff,
     build_cloud_ssl_context,
@@ -13,10 +20,13 @@ from sms_core.cloud_ws_runtime import (
     cloud_websocket_connect_kwargs,
     cloud_ws_main_app_runtime,
     cloud_ws_main_runtime,
+    prepare_cloud_ssl_context,
     wait_cloud_login_ack_runtime,
     wait_for_cloud_auth_retry_runtime,
     wait_for_cloud_imei,
 )
+from sms_ui.cloud_control_namespace_runtime import cloud_log_namespace_runtime
+from sms_ui.repeat_notice_runtime import TimedRepeatNotice
 
 
 class FakeStopEvent:
@@ -241,6 +251,30 @@ class CloudWsRuntimeTests(unittest.TestCase):
 
         self.assertIs(result, context)
         self.assertEqual(calls, [("context",), ("load", "certifi-cacert.pem")])
+
+    def test_default_wss_context_recovers_from_missing_bundle_then_survives_its_removal(self):
+        bundle = certifi.where()
+        with tempfile.TemporaryDirectory() as folder:
+            temporary_ca = Path(folder) / "cacert.pem"
+            with patch.object(cloud_ws_runtime, "_default_cloud_ssl_context", None), \
+                    patch.object(certifi, "where", return_value=str(temporary_ca)):
+                url = "wss://example.invalid/ws/device"
+                self.assertIsNone(build_cloud_ssl_context("ws://example.invalid"))
+                with self.assertRaises(CloudTrustStoreError) as missing:
+                    prepare_cloud_ssl_context()
+                self.assertIsInstance(missing.exception.__cause__, FileNotFoundError)
+
+                temporary_ca.write_text("invalid certificate", encoding="ascii")
+                with self.assertRaises(CloudTrustStoreError):
+                    cloud_websocket_connect_kwargs(url)
+                shutil.copyfile(bundle, temporary_ca)
+
+                context = prepare_cloud_ssl_context()
+                temporary_ca.unlink()
+                self.assertIs(cloud_websocket_connect_kwargs(url)["ssl"], context)
+                self.assertGreater(context.cert_store_stats()["x509_ca"], 0)
+                self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+                self.assertTrue(context.check_hostname)
 
     def test_cloud_websocket_connect_kwargs_adds_ssl_only_for_wss(self):
         self.assertEqual(
@@ -518,6 +552,127 @@ class CloudWsRuntimeTests(unittest.TestCase):
         self.assertIn(("sleep", 0.1), calls)
         self.assertTrue(any(item[0] == "log" and "连接异常：RuntimeError" in item[1][0] for item in calls))
         self.assertGreaterEqual(calls.count(("reset",)), 2)
+
+    def test_reconnect_reports_changed_errors_without_repeating_the_attempt_in_main_window(self):
+        stop_event = FakeStopEvent()
+        private = "synthetic-private-ca-path"
+        ws = FakeWebSocket(["ready"])
+        attempts = iter((
+            CloudTrustStoreError(private),
+            CloudTrustStoreError(private),
+            TimeoutError(private),
+            ws,
+        ))
+        logs, statuses = [], []
+        had_session = False
+
+        def connect(_url, **_kwargs):
+            attempt = next(attempts)
+            if isinstance(attempt, Exception):
+                raise attempt
+            return FakeConnectContext(attempt)
+
+        async def handle_message(_ws, _message):
+            nonlocal had_session
+            had_session = True
+            raise TimeoutError(private)
+
+        async def sleep(_delay):
+            if had_session:
+                stop_event.set()
+
+        asyncio.run(cloud_ws_main_runtime(
+            "ws://example.invalid",
+            1,
+            stop_event=stop_event,
+            runtime_imei=lambda: "123456789012345",
+            request_cloud_device_imei=lambda: None,
+            set_cloud_status=lambda text, _color: statuses.append(text),
+            log=lambda message, *, show_main=False, **_kwargs: logs.append((message, show_main)),
+            connect=connect,
+            set_connection_state=lambda *_args, **_kwargs: None,
+            reset_serial_log_state=lambda: None,
+            send_register=lambda _ws: _async_none(),
+            wait_login_ack=lambda _ws: _async_true(),
+            handle_message=handle_message,
+            cloud_control_enabled=True,
+            monotonic=lambda: 0.0,
+            sleep=sleep,
+            jitter=lambda *_args: 0.0,
+        ))
+
+        self.assertTrue(had_session)
+        self.assertIn("🌐 本地证书库不可用", statuses)
+        visible = [message for message, show_main in logs if show_main]
+        self.assertEqual(sum(message.startswith("正在连接") for message in visible), 1)
+        trust_errors = [message for message in visible if "本地证书库不可用" in message]
+        self.assertEqual(len(trust_errors), 1)
+        self.assertIn("文件 → 重启软件", trust_errors[0])
+        self.assertIn("重新安装客户端", trust_errors[0])
+        self.assertEqual(visible.count("连接异常：连接超时"), 2)
+        self.assertFalse(any(private in message for message, _ in logs))
+
+    def test_reconnect_reports_each_new_drop_through_the_real_main_log_filter(self):
+        stop_event = FakeStopEvent()
+        visible, file_logs = [], []
+        namespace = {
+            "_cloud_repeat_filter": TimedRepeatNotice.next_message,
+            "_cloud_main_notice": TimedRepeatNotice(
+                limit=4, reset_seconds=60.0, suffix="（后续同类消息已忽略）", monotonic=lambda: 0.0,
+            ),
+            "_cloud_file_notice": TimedRepeatNotice(
+                limit=4, reset_seconds=60.0, suffix="（后续同类消息已忽略）", monotonic=lambda: 0.0,
+            ),
+            "log_file_only": file_logs.append,
+            "ui_only": lambda message, _kind: visible.append(message),
+        }
+        install_cloud_namespace_bindings(namespace)
+        attempts = 0
+        successful_logins = 0
+
+        def connect(_url, **_kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts % 2 == 0:
+                raise TimeoutError()
+            return FakeConnectContext(FakeWebSocket(["ready"]))
+
+        async def wait_login_ack(_ws):
+            nonlocal successful_logins
+            successful_logins += 1
+            return True
+
+        async def handle_message(_ws, _message):
+            raise TimeoutError()
+
+        async def sleep(_delay):
+            if attempts >= 10:
+                stop_event.set()
+
+        asyncio.run(cloud_ws_main_runtime(
+            "ws://example.invalid",
+            1,
+            stop_event=stop_event,
+            runtime_imei=lambda: "123456789012345",
+            request_cloud_device_imei=lambda: None,
+            set_cloud_status=lambda *_args: None,
+            log=namespace["_cloud_log"],
+            connect=connect,
+            set_connection_state=lambda *_args, **_kwargs: None,
+            reset_serial_log_state=lambda: None,
+            send_register=lambda _ws: _async_none(),
+            wait_login_ack=wait_login_ack,
+            handle_message=handle_message,
+            cloud_control_enabled=True,
+            monotonic=lambda: 0.0,
+            sleep=sleep,
+            jitter=lambda *_args: 0.0,
+        ))
+
+        error = "🌐 连接异常：连接超时"
+        self.assertEqual(successful_logins, 5)
+        self.assertEqual([message for message in visible if message.startswith(error)], [error] * 5)
+        self.assertEqual(sum(message.startswith(error) for message in file_logs), 4)
 
     def test_cloud_ws_main_auth_failure_waits_for_web_password_retry(self):
         stop_event = FakeStopEvent()

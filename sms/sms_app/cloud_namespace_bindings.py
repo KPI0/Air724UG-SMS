@@ -102,8 +102,8 @@ def install_cloud_namespace_bindings(namespace):
             auto_upload=auto_upload,
         )
 
-    def cloud_log(message, show_main=False):
-        return cloud_log_namespace_runtime(namespace, message, show_main=show_main)
+    def cloud_log(message, show_main=False, **options):
+        return cloud_log_namespace_runtime(namespace, message, show_main=show_main, **options)
 
     async def cloud_send_payload(ws, payload):
         kwargs = {}
